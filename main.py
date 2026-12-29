@@ -13,7 +13,6 @@ LOW = ((1 << TOTAL_BITS) - 1) // 2047
 HIGH = LOW << 10
 BIAS = HIGH - (LOW << 1)
 FULL = HIGH | BIAS
-CELL_FLAGS = HIGH & ((1 << CELL_BITS) - 1)
 
 
 def build_tables():
@@ -22,134 +21,117 @@ def build_tables():
     members = [0] * 27
     exclusions = [1024 << offset for offset in range(0, DIGIT_BITS, 11)]
     geometry = []
+    starts = []
     selectors = [0] * (TOTAL_BITS + 1)
     for cell in range(81):
-        r, c = divmod(cell, 9)
-        column = 9 + c
-        box = 18 + 3 * (r // 3) + c // 3
-        local = 3 * (r % 3) + c % 3
-        house_bits = (2 << (11 * r + c) |
-                      2 << (11 * column + r) |
+        row, col = divmod(cell, 9)
+        column_unit = 9 + col
+        band, stack = row // 3, col // 3
+        box = 18 + 3 * band + stack
+        local = 3 * (row % 3) + col % 3
+        house_bits = (2 << (11 * row + col) |
+                      2 << (11 * column_unit + row) |
                       2 << (11 * box + local))
-        offset = 11 * cell
+
+        # Spread early guesses across the grid. Each group of nine cell
+        # fields visits every row, column and box once.
+        group = (row - stack) % 3 * 3 + (band - col) % 3
+        offset = 11 * (9 * group + 3 * stack + band)
+        # ASCII '1' (49) selects the move at offset + 2.
+        starts.append(offset - 47)
         first = 2 << offset
-        for unit in (r, column, box):
+        for unit in (row, column_unit, box):
             members[unit] |= first
             exclusions[unit] |= house_bits
         selectors[offset + 11] = 1022 << offset
-        geometry.append((offset, r, column, box, house_bits))
+        geometry.append((offset, row, column_unit, box, house_bits))
 
     # A flag's bit_length() selects its nine possible placements directly.
     digit_offsets = tuple(enumerate(range(CELL_BITS, TOTAL_BITS, DIGIT_BITS)))
     spread = 0
     for digit, base in digit_offsets:
         spread |= 1 << base
-        for unit, positions in enumerate(members, 1):
-            selectors[base + 11 * unit] = positions << digit
+        selectors[base + 11:base + DIGIT_BITS + 1:11] = [m << digit for m in members]
 
     placements = [None] * CELL_BITS
     for cell, (offset, row, column, box, house_bits) in enumerate(geometry):
-        # Multiplication copies the three bits to all nine digit blocks.
-        clear_cell = (2046 << offset) | house_bits * spread
-        neighbors = members[row] | members[column] | members[box]
-        affected = exclusions[row] | exclusions[column] | exclusions[box]
+        # Remove this cell for all digits. The two remaining masks affect
+        # only its peers and the three house flags for the chosen digit.
+        allowed = FULL ^ (2046 << offset) ^ (house_bits * spread)
+        peers = (members[row] | members[column] | members[box]) ^ (2 << offset)
+        affected = (exclusions[row] | exclusions[column] | exclusions[box]) ^ house_bits
+        start = offset + 2
         for digit, base in digit_offsets:
-            remove = clear_cell | (neighbors << digit) | (affected << base)
-            placements[offset + 2 + digit] = FULL ^ remove, cell, digit + 49
-    return selectors, placements
+            keep = allowed ^ ((peers << digit) | (affected << base))
+            placements[start + digit] = keep, cell, digit + 49
+    return selectors, placements, starts
 
 
-# Complete grids can pass through without building either lookup table.
-LINKS = MOVES = ()
-
-
-def search(board, output):
+def search(board, output, links, moves):
     while board:
-        # Only an active field with zero candidates keeps its flag after
-        # adding 1022. The spare bit absorbs a carry from the field below.
-        if HIGH & (board + BIAS):
-            return None
         # Strip one candidate per field. With a borrow we subtract two
         # instead of one, which clears the same bit since slots start at 2.
         rest = (board - LOW) & board
+        # Adding 1022 leaves the flag set only if it was the last bit
+        # left in the field. The spare low bit absorbs incoming carries.
         pending = HIGH & (rest + BIAS)
         if pending:
             while pending:
-                candidates = LINKS[pending.bit_length()] & board
+                candidates = links[pending.bit_length()] & board
                 if not candidates:
                     return None
-                keep, position, digit = MOVES[candidates.bit_length()]
+                keep, position, digit = moves[candidates.bit_length()]
                 output[position] = digit
                 board &= keep
                 # One placement can satisfy up to four pending singles.
                 pending &= keep
             continue
 
-        # Strip a second candidate to find two-way branches. Prefer cells
-        # over houses, falling back to any open constraint if none is a pair.
+        # An empty field loses its active flag when stripping the first
+        # bit. We only need to check for these before branching.
+        if HIGH & (board ^ rest):
+            return None
+
+        # Strip a second candidate to find pairs. The lowest flag prefers
+        # a cell over a house. A puzzle without pairs can still branch.
         after_two = rest & (rest - LOW)
-        pairs = HIGH & (after_two + BIAS)
-        flags = (pairs & CELL_FLAGS) or pairs or (board & HIGH)
-        options = LINKS[flags.bit_length()] & board
+        flags = HIGH & (after_two + BIAS) or board & HIGH
+        options = links[(flags & -flags).bit_length()] & board
 
-        # Try the low bit first. A failed branch can leave stale digits
-        # only in open cells, all of which a solution must fill again.
-        remaining = options & (options - 1)
-        while remaining:
-            candidate = options ^ remaining
-            keep, position, digit = MOVES[candidate.bit_length()]
+        # Stale digits after backtracking are always in open cells and
+        # will be overwritten before returning a complete solution.
+        while options:
+            candidate = options & -options
+            keep, position, digit = moves[candidate.bit_length()]
             output[position] = digit
-            if search(board & keep, output):
+            if search(board & keep, output, links, moves):
                 return output
-            options = remaining
-            remaining &= remaining - 1
-
-        # The last option needs no recursive call or saved board.
-        keep, position, digit = MOVES[options.bit_length()]
-        output[position] = digit
-        board &= keep
+            options ^= candidate
+        return None
     return output
 
 
-def solve_grid(grid):
-    global LINKS, MOVES
-    if b'0' not in grid:
-        return grid
-    if not MOVES:
-        LINKS, MOVES = build_tables()
-    state = FULL
-    for position, digit in enumerate(grid):
-        if digit != 48:
-            # A cell's digit slots have one-based indices 2 through 10.
-            index = 11 * position + digit - 47
-            state &= MOVES[index][0]
-    return search(state, bytearray(grid))
-
-
 def solve_batch(data):
+    links, moves, starts = build_tables()
     # Normalize before lookup so both blank conventions share a cache key.
-    count, *grids = data.replace(b'.', b'0').split()
-    solutions = {}
-    lines = []
-    for grid in grids:
-        answer = solutions.get(grid)
-        if answer is None:
-            answer = solve_grid(grid)
-            solutions[grid] = answer
-        lines.append(answer)
-    lines.append(b'')
-    return b'\n'.join(lines)
-
-
-def main():
-    filename, = os.listdir('/input')
-    case_id = filename.removesuffix('.in')
-    with open('/input/' + filename, 'rb') as source:
-        data = source.read()
-    answers = solve_batch(data)
-    with open('/output/' + case_id + '.out', 'wb') as destination:
-        destination.write(answers)
+    grids = data.replace(b'.', b'0').split()[1:]
+    solutions = dict.fromkeys(grids)
+    for grid in solutions:
+        board = FULL
+        for digit, start in zip(grid, starts):
+            if digit != 48:
+                board &= moves[start + digit][0]
+        solutions[grid] = search(board, bytearray(grid), links, moves)
+    return b'\n'.join(map(solutions.get, grids)) + b'\n'
 
 
 if __name__ == '__main__':
-    main()
+    inputs = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
+    outputs = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
+    filename, = os.listdir(inputs)
+    with open(inputs + '/' + filename, 'rb') as source:
+        answers = solve_batch(source.read())
+    with open(outputs + '/' + filename[:-3] + '.out', 'wb') as destination:
+        destination.write(answers)
+    # Both files are closed. This one-shot process has no cleanup left to run.
+    os._exit(0)
